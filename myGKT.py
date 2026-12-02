@@ -50,7 +50,7 @@ def calculate_comprehensive_skill_weights(
 
 
 class DSGEKT(nn.Module):
-    def __init__(self,num_exercises: int, num_skills: int, sequences=None,
+    def __init__(self, num_exercises: int, num_skills: int, sequences=None,
                  q_matrix=None, hidden_dim: int = 128, embed_dim: int = 128, dropout: float = 0.2):
         super().__init__()
 
@@ -58,7 +58,7 @@ class DSGEKT(nn.Module):
         self.num_skills = num_skills
         self.hidden_dim = hidden_dim
         self.embed_dim = embed_dim
-        self.max_short_window = 10
+        self.max_short_window = 8
 
         if sequences is not None:
             skill_weights_value = calculate_comprehensive_skill_weights(
@@ -122,24 +122,47 @@ class DSGEKT(nn.Module):
             nn.Linear(256, 1),
             nn.Sigmoid()
         )
-
-        self.predictor_long = nn.Sequential(
-            nn.Linear(embed_dim * 3, 256),
-            nn.ReLU(),
-            nn.Dropout(dropout),
-            nn.Linear(256, 1),
-            nn.Sigmoid()
-        )
-
-        self.predictor_short = nn.Sequential(
-            nn.Linear(embed_dim * 3, 256),
-            nn.ReLU(),
-            nn.Dropout(dropout),
-            nn.Linear(256, 1),
-            nn.Sigmoid()
-        )
-
         self.norm_fusion = nn.LayerNorm(hidden_dim)
+
+    def compute_Interactive_Features_embedding(self, ex_emb, sk_emb, res_emb, emotional_modual):
+        return self.compute_interaction_embedding(ex_emb, sk_emb, res_emb, emotional_modual)
+
+    def compute_Behavioral_Features_embedding(self, attempt_emb, hint_emb):
+        return self.compute_behavior_embedding(attempt_emb, hint_emb)
+
+    def calculate_Learning_Context_Signals_embedding(self, time_emb, interval_emb):
+        return self.calculate_time_embedding(time_emb, interval_emb)
+
+    def _emotional_modulation_with_weights(self, time_raw, interval_raw, attempt_raw, hint_raw, emo_emb):
+        feats = [time_raw, interval_raw, attempt_raw, hint_raw]
+        time_emb, interval_emb, attempt_emb, hint_emb = [
+            proj(x) for proj, x in zip(self.feat_proj, feats)
+        ]
+        emo_proj = self.emo_proj(emo_emb)
+
+        batch_graph = self._build_batch_sparse_graph(
+            time_emb, interval_emb, attempt_emb, hint_emb, emo_proj
+        )
+
+        B, L, _ = time_emb.shape
+        edge_weights = batch_graph.edge_attr.squeeze(-1).view(B, L, 4)
+        relative_contribution = edge_weights / (edge_weights.sum(dim=-1, keepdim=True) + 1e-8)
+
+        x_gnn = self.gat(
+            batch_graph.x,
+            batch_graph.edge_index,
+            batch_graph.edge_attr
+        )
+
+        emo_indices = torch.arange(4, batch_graph.num_nodes, 5, device=time_raw.device)
+        emo_gnn = x_gnn[emo_indices].view(*emo_emb.shape)
+
+        emotion_before = emo_emb
+        emotion_after = emo_gnn + emo_emb
+        emotion_delta = torch.norm(emotion_after - emotion_before, dim=-1).view(B, L)
+
+        return emotion_after, edge_weights, relative_contribution, emotion_before, emotion_delta
+
 
     def _build_proj(self):
         return nn.Sequential(
@@ -168,6 +191,7 @@ class DSGEKT(nn.Module):
             dim=-1
         )
         return self.features_fusion(interaction_all)
+        # return inter_emb
 
     def emotional_modulation(self, time_raw, interval_raw, attempt_raw, hint_raw, emo_emb):
         feats = [time_raw, interval_raw, attempt_raw, hint_raw]
@@ -363,8 +387,8 @@ class DSGEKT(nn.Module):
                     dim=-1
                 )
 
-                pred_long = self.predictor_long(pred_long_input).squeeze(-1)
-                pred_short = self.predictor_short(pred_short_input).squeeze(-1)
+                pred_long = self.predictor(pred_long_input).squeeze(-1)
+                pred_short = self.predictor(pred_short_input).squeeze(-1)
 
                 distill_loss_t = F.mse_loss(
                     pred_short,
@@ -437,3 +461,127 @@ class DSGEKT(nn.Module):
             total_loss = pred_loss
 
         return total_loss
+
+    @torch.no_grad()
+    def forward_with_explanations(
+            self, exercise_seq, skill_seq, response_seq,
+            time_seq, interval_seq, attempt_seq, hint_seq,
+            emotion_labels, q_matrix):
+
+        B, L = exercise_seq.shape
+        device = exercise_seq.device
+
+        ex_emb = self.exercise_embed(exercise_seq.long())
+        sk_emb = self.skill_embed(skill_seq.long())
+        res_emb = self.response_embed(response_seq.long())
+        emo_emb = self.emotion_embed(emotion_labels.long())
+
+        time_raw = time_seq.float().unsqueeze(-1)
+        interval_raw = interval_seq.float().unsqueeze(-1)
+        attempt_raw = attempt_seq.float().unsqueeze(-1)
+        hint_raw = hint_seq.float().unsqueeze(-1)
+
+        time_emb = self.proj_time(time_raw)
+        interval_emb = self.proj_interval(interval_raw)
+        attempt_emb = self.proj_attempt(attempt_raw)
+        hint_emb = self.proj_hint(hint_raw)
+
+        (emotional_modual, edge_weights, relative_contribution, emotion_before,
+         emotion_delta) = self._emotional_modulation_with_weights(
+            time_raw, interval_raw, attempt_raw, hint_raw, emo_emb
+        )
+
+        curr_interaction = self.compute_Interactive_Features_embedding(ex_emb, sk_emb, res_emb, emotional_modual)
+        curr_behavior = self.compute_Behavioral_Features_embedding(attempt_emb, hint_emb)
+        curr_lcs = self.calculate_Learning_Context_Signals_embedding(time_emb, interval_emb)
+
+        fused_features = self.fusion_features(curr_interaction, curr_behavior, curr_lcs)
+
+        h_long = self.initial_knowledge.expand(B, self.hidden_dim)
+        short_memory = torch.zeros(B, self.max_short_window, self.hidden_dim, device=device)
+
+        explanations = {
+            'forget_gates': [],
+            'learning_gates': [],
+            'retain_weights': [],
+            'learn_weights': [],
+            'memory_update': [],
+            'h_long_states': [],
+            'h_short_states': [],
+            'h_final_states': [],
+            'predictions': [],
+            'pred_long': [],
+            'pred_short': [],
+            'interaction_feature': curr_interaction,
+            'behavior_feature': curr_behavior,
+            'lcs_feature': curr_lcs,
+            'fused_feature': fused_features,
+            'edge_weights': edge_weights,
+            'relative_contribution': relative_contribution,
+            'emotion_before': emotion_before,
+            'emotion_after': emotional_modual,
+            'emotion_delta': emotion_delta,
+        }
+
+        for t in range(L):
+            _, win_len, _ = short_memory.shape
+            mask = torch.triu(torch.ones(win_len, win_len, device=device), diagonal=1)
+            mask = mask.masked_fill(mask == 1, float("-inf"))
+
+            short_encoded = self.short_transformer(short_memory, mask=mask)
+            h_short = short_encoded[:, -1]
+
+            # h_short_proj = self.norm_fusion(h_short[:, :self.hidden_dim])
+            h_short_proj = h_short
+            h_final_norm = self.norm_fusion(h_long + h_short_proj)
+
+            pred = self.predictor(
+                torch.cat([h_final_norm, ex_emb[:, t], sk_emb[:, t]], dim=-1)
+            ).squeeze(-1)
+            pred_long = self.predictor(
+                torch.cat([h_long, ex_emb[:, t], sk_emb[:, t]], dim=-1)
+            ).squeeze(-1)
+            pred_short = self.predictor(
+                torch.cat([h_short_proj, ex_emb[:, t], sk_emb[:, t]], dim=-1)
+            ).squeeze(-1)
+
+            ff_t = fused_features[:, t]
+
+            forget_g = self.forget_gate(h_long, ff_t)
+            learning_g, candidate = self.learning_gate(h_long, ff_t)
+
+            retain_weight = forget_g
+            learn_weight = (1.0 - forget_g) * learning_g
+            new_h_long = retain_weight * h_long + learn_weight * candidate
+
+            memory_update = torch.norm(new_h_long - h_long, dim=-1)
+
+            explanations['forget_gates'].append(forget_g)
+            explanations['learning_gates'].append(learning_g)
+            explanations['retain_weights'].append(retain_weight)
+            explanations['learn_weights'].append(learn_weight)
+            explanations['memory_update'].append(memory_update)
+            explanations['h_long_states'].append(h_long.clone())
+            explanations['h_short_states'].append(h_short_proj.clone())
+            explanations['h_final_states'].append(h_final_norm.clone())
+            explanations['predictions'].append(pred)
+            explanations['pred_long'].append(pred_long)
+            explanations['pred_short'].append(pred_short)
+
+            h_long = new_h_long
+            short_memory = torch.cat([short_memory[:, 1:], ff_t.unsqueeze(1)], dim=1)
+
+        for key in [
+            'forget_gates', 'learning_gates',
+            'retain_weights', 'learn_weights',
+            'memory_update', 'h_long_states',
+            'h_short_states', 'h_final_states',
+            'predictions', 'pred_long', 'pred_short'
+        ]:
+            explanations[key] = torch.stack(explanations[key], dim=1)
+
+        return explanations['predictions'], explanations
+
+
+
+
